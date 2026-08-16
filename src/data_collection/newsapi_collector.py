@@ -8,8 +8,8 @@ from src.settings import (NEWSAPI_KEY,
                           MAX_PAGES_PER_QUERY,
                           NEWSAPI_LANGUAGE, 
                           NEWSAPI_SORT_BY, 
-                          NEWSAPI_PAGE_SIZE, 
-                          RAW_DIR
+                          NEWSAPI_PAGE_SIZE,
+                          ARTICLE_SOURCES_DIR
                           )
 
 
@@ -115,7 +115,7 @@ def main() -> None:
     df = collect_newsapi_articles()
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    output_path = RAW_DIR / f"newsapi_articles_{timestamp}.csv"
+    output_path = ARTICLE_SOURCES_DIR / f"newsapi_articles_{timestamp}.csv"
 
     df.to_csv(output_path, index=False, encoding="utf-8-sig")
     print(f"\nSaved {len(df)} rows to {output_path}")

@@ -1,16 +1,21 @@
 """
-Fetch the full text of news articles collected by the data collectors.
+Fetches the full text of news articles collected by the data collectors.
 
-NewsAPI truncates the `content` field to roughly 200 characters, which is
+NewsAPI truncates the 'content' field to roughly 200 characters, which is
 too little for meaningful sentiment analysis. This module visits each
 article URL, extracts the main body text, and writes an enriched dataset
 to data/processed.
+
+This stage runs once a day and is deliberately incremental. It looks only
+at today's collection run and writes only the articles it has not seen
+before, so each daily file is small and no article is ever fetched twice.
+The weekly analysis rebuilds the full picture by reading the last seven of
+these files.
 """
 
 import re
 import time
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import pandas as pd
@@ -18,28 +23,26 @@ import requests
 import trafilatura
 
 from src.settings import (
-    RAW_DIR,
-    PROCESSED_DIR,
+    ARTICLE_SOURCES_DIR,
+    SCRAPED_DIR,
     REQUEST_TIMEOUT,
-    MIN_ARTICLE_LENGTH,
-    MAX_ARTICLE_LENGTH,
+    MIN_ARTICLE_WORDS,
+    MAX_ARTICLE_WORDS,
+    MIN_ARTICLE_CHARS,
+    MAX_ARTICLE_CHARS,
+    SCRAPE_WINDOW_DAYS,
 )
+from src.utils.io import find_dated_files, find_files_from_today, load_and_concat
 
 # A common desktop browser user-agent used to reduce the chance of
-# websites rejecting automated requests. It does not need to exactly
-# match your own browser.
+# websites rejecting automated requests. 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 
-# Seconds to wait between requests. Scraping politely means not hammering
-# a publisher's server with rapid-fire requests.
+# Seconds to wait between requests.
 REQUEST_DELAY = 1.0
-
-# Only use raw CSVs collected within this many days. Older collection runs
-# are ignored so the scraper does not keep dragging stale articles along.
-RAW_FILE_MAX_AGE_DAYS = 7
 
 # Google News RSS links are redirect stubs, not publisher pages, so they
 # cannot be scraped. Any URL on these hosts is skipped.
@@ -48,7 +51,7 @@ UNSCRAPEABLE_HOSTS = {"news.google.com"}
 # Hosts that can be fetched but are not news coverage. Broad search terms
 # such as "GPU" and "Cloud Computing" match package registries and academic
 # journals, which are not public discussion of the AI industry and would
-# skew the analysis. Skipping them here also avoids pointless requests.
+# skew the analysis.
 NON_NEWS_HOSTS = {
     # Software package registries and code hosting
     "pypi.org",
@@ -69,110 +72,80 @@ NON_NEWS_HOSTS = {
     "javascriptweekly.com",
 }
 
-# Statuses treated as final. Anything else (a timeout, a blocked request)
-# is worth retrying on the next run, so it is not served from the cache.
-CACHEABLE_STATUSES = {"ok", "too_short", "too_long"}
+# Statuses treated as settled: either we have the text, or we know we are
+# never going to get it. An article with one of these is not looked at
+# again. Anything else - a timeout, a blocked request, a run cut short -
+# is worth another attempt tomorrow.
+FINAL_STATUSES = {
+    "ok",
+    "too_short",
+    "too_long",
+    "unscrapeable",
+    "non_news_source",
+    "invalid_url",
+}
 
-# Free-text columns that may contain line breaks from the source data.
-# `author` is included because some publishers put multi-line bylines there.
 TEXT_COLUMNS = ["title", "author", "description", "content", "analysis_text", "full_text"]
 
-# Matches the _YYYYMMDD_HHMMSS stamp the collectors put in their filenames.
-FILENAME_TIMESTAMP = re.compile(r"_(\d{8}_\d{6})\.csv$")
-
-
-def parse_file_timestamp(path: Path) -> datetime | None:
+def load_todays_raw_articles() -> pd.DataFrame:
     """
-    Read the collection time out of a raw CSV's filename.
+    Loads the raw article CSVs written by today's collection run.
 
-    The collectors name their files like `newsapi_articles_20260806_115526.csv`.
-    Using the filename is more reliable than the file's modified date, which
-    cloud sync tools such as OneDrive can silently change.
+    Both collectors write the same columns, so their files stack directly
+    on top of each other. Identical articles are collapsed before a request is made.
     """
-    match = FILENAME_TIMESTAMP.search(path.name)
-    if not match:
-        return None
-
-    stamp = datetime.strptime(match.group(1), "%Y%m%d_%H%M%S")
-    return stamp.replace(tzinfo=timezone.utc)
-
-
-def load_raw_articles(max_age_days: int | None = RAW_FILE_MAX_AGE_DAYS) -> pd.DataFrame:
-    """
-    Load and combine raw article CSVs from data/raw.
-
-    Both collectors write the same columns, so the files stack directly on
-    top of each other. Pass `max_age_days=None` to load every file
-    regardless of age.
-    """
-    csv_paths = sorted(RAW_DIR.glob("*_articles_*.csv"))
-
-    if max_age_days is not None:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
-        kept = []
-        for path in csv_paths:
-            collected_at = parse_file_timestamp(path)
-            if collected_at is None or collected_at >= cutoff:
-                kept.append(path)
-            else:
-                print(f"  Ignoring {path.name} (older than {max_age_days} days)")
-        csv_paths = kept
+    csv_paths = find_files_from_today(ARTICLE_SOURCES_DIR, "*_articles_*.csv")
 
     if not csv_paths:
         raise FileNotFoundError(
-            f"No raw article CSVs found in {RAW_DIR} within the last "
-            f"{max_age_days} days. Run the collectors in src/data_collection first."
+            f"No collector CSVs from today found in {ARTICLE_SOURCES_DIR}. "
+            "Run the collectors in src/data_collection first."
         )
 
-    frames = []
-    for path in csv_paths:
-        frame = pd.read_csv(path)
-        print(f"  Loaded {len(frame):>4} rows from {path.name}")
-        frames.append(frame)
-
-    df = pd.concat(frames, ignore_index=True)
-
-    # Later files are the more recent runs, so keep the last copy of any
-    # article that appears in more than one collection.
+    df = load_and_concat(csv_paths, label="articles")
+    before = len(df)
     df = df.drop_duplicates(subset=["dedupe_key"], keep="last").reset_index(drop=True)
+
+    print(f"  {len(df)} unique articles today ({before - len(df)} collected twice)")
 
     return df
 
 
-def load_scrape_cache() -> dict[str, dict]:
+def load_seen_keys() -> set[str]:
     """
-    Build a lookup of articles already scraped in previous runs.
+    Collects the dedupe_keys of articles already scraped this window.
 
-    Reads the most recent file in data/processed and returns
-    {dedupe_key: {"full_text": ..., "scrape_status": ...}} for every
-    article whose status is final. Re-scraping those would waste a
-    request and hit the publisher for nothing.
+    Both collectors look back seven days, so most of what arrives today
+    also arrived yesterday. Without this check the same article would be
+    fetched once a day for a week - wasted requests, and needless load on
+    the publisher.
+
+    Only final statuses count as seen. A timeout or a blocked request is
+    worth another attempt tomorrow, so those keys are left out and the
+    article is retried.
     """
-    processed_paths = sorted(PROCESSED_DIR.glob("scraped_articles_*.csv"))
+    paths = find_dated_files(
+        SCRAPED_DIR, "scraped_articles_*.csv", max_age_days=SCRAPE_WINDOW_DAYS
+    )
 
-    if not processed_paths:
-        print("  No previous scrape found - starting fresh")
-        return {}
+    if not paths:
+        print("  No previous scrape in the window - starting fresh")
+        return set()
 
-    latest = processed_paths[-1]
-    previous = pd.read_csv(latest)
+    seen: set[str] = set()
+    for path in paths:
+        previous = pd.read_csv(path, usecols=lambda c: c in {"dedupe_key", "scrape_status"})
 
-    if "scrape_status" not in previous.columns:
-        print(f"  {latest.name} has no scrape_status column - ignoring")
-        return {}
+        if "scrape_status" not in previous.columns:
+            print(f"  {path.name} has no scrape_status column - ignoring")
+            continue
 
-    usable = previous[previous["scrape_status"].isin(CACHEABLE_STATUSES)]
+        final = previous[previous["scrape_status"].isin(FINAL_STATUSES)]
+        seen.update(final["dedupe_key"].dropna().astype(str))
 
-    cache = {
-        row["dedupe_key"]: {
-            "full_text": row["full_text"],
-            "scrape_status": row["scrape_status"],
-        }
-        for _, row in usable.iterrows()
-    }
+    print(f"  {len(seen)} articles already scraped in the last {SCRAPE_WINDOW_DAYS} days")
 
-    print(f"  Loaded {len(cache)} cached articles from {latest.name}")
-    return cache
+    return seen
 
 
 def host_matches(netloc: str, hosts: set[str]) -> bool:
@@ -251,10 +224,19 @@ def classify_text(text: str | None) -> str:
     """
     Judge whether extracted text looks like a usable news article.
 
-    This is the single place the length rules live. Both freshly scraped
-    text and text reloaded from the cache pass through it, so changing
-    MIN/MAX_ARTICLE_LENGTH re-labels the whole dataset on the next run
-    instead of only affecting newly fetched articles.
+    This is the single place the length rules are applied, and it runs on
+    the fetch path only. Articles scraped on an earlier day are skipped by
+    `select_new_articles` - "too_short" and "too_long" are both in
+    FINAL_STATUSES - so their labels stay as they were written that day.
+
+    That means changing a threshold in settings.py does NOT re-label the
+    existing corpus. It applies to newly fetched articles, and reaches the
+    whole dataset only as the seven-day window rolls the old files out.
+
+    Length is judged on words *and* characters, and the text has to satisfy
+    both. Either measure alone has a blind spot the other covers - see the
+    note above the thresholds in settings.py. Failing either one is enough
+    to be labelled, so the two rules are combined with `or`, not `and`.
     """
     if not isinstance(text, str) or not text.strip():
         return "extraction_failed"
@@ -262,12 +244,21 @@ def classify_text(text: str | None) -> str:
     # Text is kept either way so a flagged article can still be inspected,
     # but the label lets the analysis exclude it.
     word_count = len(text.split())
+    char_count = len(text)
 
-    if word_count < MIN_ARTICLE_LENGTH:
-        return "too_short"
-
-    if word_count > MAX_ARTICLE_LENGTH:
+    # "Too long" is tested first, and the order matters. Text extracted
+    # without spaces - a run-together blob - counts as a single word however
+    # large it is, so a check on the minimum would label a 40,000-character
+    # blob "too_short". Testing the maximum first gives it the label that
+    # matches what it actually is.
+    #
+    # Nothing is misclassified by this order: no text can be over a maximum
+    # and under a minimum on the same measure.
+    if word_count > MAX_ARTICLE_WORDS or char_count > MAX_ARTICLE_CHARS:
         return "too_long"
+
+    if word_count < MIN_ARTICLE_WORDS or char_count < MIN_ARTICLE_CHARS:
+        return "too_short"
 
     return "ok"
 
@@ -317,41 +308,37 @@ def tidy_text_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def scrape_articles(
-    df: pd.DataFrame,
-    cache: dict[str, dict] | None = None,
-    limit: int | None = None,
-) -> pd.DataFrame:
+def select_new_articles(df: pd.DataFrame, seen: set[str]) -> pd.DataFrame:
+    """
+    Drop the articles that a previous day in this window already settled.
+    """
+    is_new = ~df["dedupe_key"].astype(str).isin(seen)
+    print(f"  {int(is_new.sum())} new, {int((~is_new).sum())} already scraped")
+
+    return df[is_new].reset_index(drop=True)
+
+
+def scrape_articles(df: pd.DataFrame, limit: int | None = None) -> pd.DataFrame:
     """
     Scrape the full text for every scrapeable article in `df`.
 
     Adds four columns: full_text, word_count, scrape_status and scraped_at.
-    Articles found in `cache` are reused instead of re-fetched. Set `limit`
+    Every row here is expected to be new - articles seen on an earlier day
+    are filtered out by `select_new_articles` before this runs. Set `limit`
     to try a small sample before committing to a full run.
     """
     df = df.copy()
-    cache = cache or {}
     df["skip_reason"] = df["url"].apply(url_skip_reason)
 
     full_texts: dict[int, str | None] = {}
     statuses: dict[int, str] = {}
-    pending: list[tuple[int, pd.Series]] = []
 
-    # Split the scrapeable articles into "already known" and "still to do".
-    for index, row in df[df["skip_reason"].isna()].iterrows():
-        cached = cache.get(row["dedupe_key"])
-        if cached is not None:
-            # Re-classify rather than reusing the stored status: the text is
-            # the fact worth caching, the status is only our reading of it.
-            full_texts[index] = cached["full_text"]
-            statuses[index] = classify_text(cached["full_text"])
-        else:
-            pending.append((index, row))
+    pending = list(df[df["skip_reason"].isna()].iterrows())
 
     if limit is not None:
         pending = pending[:limit]
 
-    print(f"\n{len(full_texts)} from cache | {len(pending)} to scrape")
+    print(f"\n{len(pending)} to scrape")
     print("Skipped before fetching:")
     print(df["skip_reason"].value_counts().to_string(), "\n")
 
@@ -388,28 +375,32 @@ def scrape_articles(
 
 def main() -> None:
     """
-    Load raw articles, scrape their full text, and save the result.
+    Scrape today's newly collected articles and save them as one day's file.
     """
-    print("Loading raw articles...")
-    df = load_raw_articles()
-    print(f"  Combined total: {len(df)} unique articles")
+    print("Loading today's raw articles...")
+    df = load_todays_raw_articles()
 
-    print("\nLoading scrape cache...")
-    cache = load_scrape_cache()
+    print("\nChecking what has already been scraped...")
+    seen = load_seen_keys()
+    df = select_new_articles(df, seen)
+
+    if df.empty:
+        print("\nNothing new to scrape today - no file written.")
+        return
 
     # Set `limit` to a small number to try a sample run; None scrapes
-    # everything not already covered by the cache.
-    scraped = scrape_articles(df, cache=cache, limit=None)
+    # every new article.
+    scraped = scrape_articles(df, limit=None)
     scraped = tidy_text_columns(scraped)
 
     print("\nResults by status:")
     print(scraped["scrape_status"].value_counts().to_string())
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    output_path = PROCESSED_DIR / f"scraped_articles_{timestamp}.csv"
+    output_path = SCRAPED_DIR / f"scraped_articles_{timestamp}.csv"
 
     scraped.to_csv(output_path, index=False, encoding="utf-8-sig")
-    print(f"\nSaved {len(scraped)} rows to {output_path}")
+    print(f"\nSaved {len(scraped)} new articles to {output_path}")
 
 
 if __name__ == "__main__":

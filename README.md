@@ -1,2 +1,2 @@
-### NewsAPI Raw Outputs
-The "content" of the articles is truncated.
+### 🚧 Work in Progress 🚧
+~watch this space~

@@ -5,7 +5,7 @@ import pandas as pd
 import feedparser
 
 from src.entities import SEARCH_TERMS
-from src.settings import GOOGLE_NEWS_RSS_BASE_URL, RAW_DIR
+from src.settings import GOOGLE_NEWS_RSS_BASE_URL, ARTICLE_SOURCES_DIR
 
 
 def build_rss_url(query: str) -> str:
@@ -89,7 +89,7 @@ def main() -> None:
     df = collect_google_news_articles()
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    output_path = RAW_DIR / f"google_news_rss_articles_{timestamp}.csv"
+    output_path = ARTICLE_SOURCES_DIR / f"google_news_rss_articles_{timestamp}.csv"
 
     df.to_csv(output_path, index=False, encoding="utf-8-sig")
     print(f"\nSaved {len(df)} rows to {output_path}")

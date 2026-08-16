@@ -30,14 +30,18 @@ Thumbs.db
 # Logs
 *.log
 
-# Large datasets
-data/raw/
+# Large datasets - every stage of the pipeline's output.
+# The folders themselves are kept (via .gitkeep) so a fresh clone has
+# somewhere to write; only the CSVs are excluded.
+data/article_sources/*.csv
+data/scraped/*.csv
+data/processed/*.csv
 
 # Experiments
 tests/notebooks
 
 # Environment variables
-.env
+environment.yml
 
 # Conda environments
 conda-meta/
@@ -47,3 +51,9 @@ conda-meta/
 
 # Output files
 *.tmp
+
+# Private working notes - running record of what changed and why
+.session_log.md
+
+# Local commands
+run_pipeline.cmd
