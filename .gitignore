@@ -36,9 +36,11 @@ Thumbs.db
 data/article_sources/*.csv
 data/scraped/*.csv
 data/processed/*.csv
+data/sentiment/*.csv
 
 # Experiments
-tests/notebooks
+tests/
+validation/*.csv
 
 # Environment variables
 environment.yml

@@ -26,6 +26,12 @@ ARTICLE_SOURCES_DIR = DATA_DIR / "article_sources"
 SCRAPED_DIR = DATA_DIR / "scraped"
 PROCESSED_DIR = DATA_DIR / "processed"
 
+# Sentiment scores are not the article corpus at a further stage of
+# preparation - they are a new measurement taken from it, the first output
+# of the project that is a finding rather than an input. They get their own
+# folder so that distinction stays visible in the file tree.
+SENTIMENT_DIR = DATA_DIR / "sentiment"
+
 LOGS_DIR = BASE_DIR / "logs"
 
 OUTPUTS_DIR = BASE_DIR / "outputs"
@@ -96,6 +102,108 @@ MAX_ARTICLE_WORDS = 5000
 MIN_ARTICLE_CHARS = 300
 MAX_ARTICLE_CHARS = 32_000
 
+# -------------------------------------------------------------------
+# Sentiment settings
+# -------------------------------------------------------------------
+# VADER returns a "compound" score from -1 (most negative) to +1 (most
+# positive). Turning that number into a positive/neutral/negative label
+# needs a band around zero, and 0.05 is the threshold VADER's own authors
+# publish for exactly this purpose.
+#
+# It is defined here, once, because two different columns use it - the
+# headline score and the body score. Retyping it per column is how the two
+# quietly end up measuring different things.
+SENTIMENT_NEUTRAL_THRESHOLD = 0.05
+
+# Where the neutral band sits for BODY scores - the centre, not the width.
+#
+# Titles are centred on zero, as VADER intends. Bodies are not: measured on
+# a 4,036-row corpus the median body score is +0.150, because ordinary
+# journalistic prose carries more mildly positive words ("best", "help",
+# "leading", "gains") than negative ones. Judged against a band centred on
+# zero, 78% of articles come out positive and only 6.6% negative, which
+# says more about English than about AI coverage. Re-centred, the split is
+# 35% negative / 30% neutral / 35% positive.
+#
+# PROVISIONAL. The constant is defensible but not yet validated:
+#
+#   For it - the daily medians over seven days ran 0.109 to 0.169, so the
+#   offset behaves like a property of news prose rather than of the week's
+#   events. That stability is what makes freezing a constant reasonable.
+#
+#   Against it - source medians vary far more (PRNewswire +0.321, The Next
+#   Web +0.065). PRNewswire is press-release copy that genuinely IS
+#   promotional, so some of that offset is real sentiment we should not be
+#   subtracting. Nothing in the data separates lexicon bias from genuine
+#   tone; only hand-labelled articles can.
+#
+# So this is a calibration awaiting evidence, and the hand-labelled sample
+# is expected to move it. It is FROZEN in the meantime and must never be
+# recomputed automatically from each week's data - a threshold that follows
+# the corpus makes weeks incomparable, which is the whole point of the
+# weekly cadence.
+#
+# RESOLVED 2026-08-22, then DORMANT from 2026-08-24.
+#
+# The 176-article sample answered it: fitting on the tuning half chose
+# +0.23, which beat the incumbent by 0.017 macro F1 on the held-out half
+# against a 0.02 margin. It did not clear the bar, so 0.15 stands - a
+# result, not a failure to decide. See tests/validation/PRE_REGISTRATION.md.
+#
+# Two days later VADER left the pipeline, so nothing in a scheduled run
+# reads this any more. It is kept, at its calibrated value, because
+# vader_analysis.py still runs by hand and the validation scripts import
+# it. Do not delete it to tidy up: re-deriving it costs 176 hand labels.
+BODY_SENTIMENT_CENTRE = 0.15
+
+# How far the weekly median may drift from BODY_SENTIMENT_CENTRE before the
+# stage says so. Set at 0.05 - about 2.5x the largest day-to-day deviation
+# seen when the constant was chosen - so ordinary weeks stay quiet and a
+# real shift in corpus composition does not pass unnoticed.
+BODY_SENTIMENT_DRIFT_TOLERANCE = 0.05
+
+# Body sentiment is scored only for articles whose text we trust.
+#
+# A populated `clean_body` is NOT sufficient. `too_short` rows fell under
+# the length floor, and `boilerplate` rows carry text that deduplicate.py
+# identified as a navigation menu shared across several headlines - the
+# extractor grabbed site furniture instead of the article. Scoring either
+# would put a number on text that is not the article, which is worse than
+# leaving the row unscored.
+BODY_SENTIMENT_STATUSES = {"ok"}
+
+# -------------------------------------------------------------------
+# Topic relevance
+# -------------------------------------------------------------------
+# How many topic-vocabulary mentions per 1,000 words an article needs
+# before it counts as being about this project's subject.
+#
+# Hand-labelling 150 articles on 2026-08-19 found 43% of the corpus was off
+# topic - war coverage, weather, Indian domestic politics, gaming hardware
+# deals - because the collectors were sending unquoted multi-word queries
+# and NewsAPI was matching loosely. Quoting the phrases fixes the cause;
+# this screens what still gets through.
+#
+# Set at 8.0 on the evidence:
+#
+#   Chosen on the 90 randomly sampled rows, where it lifted relevance from
+#   57% to 85% while losing 7 of 51 genuinely relevant articles.
+#
+#   Held on the 60 rows drawn separately - those were selected on which
+#   sentiment model disagreed about them, which has nothing to do with
+#   relevance, so they are a fair holdout here. Relevance there went 55%
+#   to 83%, losing 3 of 33.
+#
+# Density rather than a raw count, because a raw count rewards length: a
+# long article about anything accumulates stray hits on "cloud" and
+# "model". Density asks what the article is about.
+#
+# FROZEN, for the same reason as BODY_SENTIMENT_CENTRE - a screen that
+# followed each week's data would make the weeks incomparable. It is also
+# PROVISIONAL: it was measured on a corpus collected with the old unquoted
+# queries, so the next weekly run is the first honest test of it.
+TOPIC_DENSITY_THRESHOLD = 8.0
+
 # How many days of daily scrape files make up one weekly analysis.
 # The analysis is a rolling weekly recap, so older articles are deliberately
 # left out rather than diluting the current picture.
@@ -114,6 +222,7 @@ for folder in [
     ARTICLE_SOURCES_DIR,
     SCRAPED_DIR,
     PROCESSED_DIR,
+    SENTIMENT_DIR,
     FIGURES_DIR,
     TABLES_DIR,
     EXPORTS_DIR,

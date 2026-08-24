@@ -19,6 +19,7 @@ Examples
 """
 
 import argparse
+import os
 import subprocess
 import sys
 import time
@@ -27,6 +28,24 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 LOGS_DIR = BASE_DIR / "logs"
+
+# Print UTF-8 whatever we are attached to, and never die trying.
+#
+# The wrappers set PYTHONIOENCODING and this process sets it for the stages
+# it spawns, but neither covers `python run_pipeline.py` typed straight into
+# a shell with its output redirected - there stdout falls back to the ANSI
+# codepage and any character outside it raises UnicodeEncodeError. That took
+# down a FinBERT run on 2026-08-24, and not on an article title: Hugging
+# Face's "Loading weights" progress bar is drawn with block characters that
+# cp1252 has no room for.
+#
+# errors="replace" is the important half. Encoding is a display concern, and
+# a mangled character in a console line is a trivial cost next to a pipeline
+# run aborting three stages in.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
 class Stage:
@@ -78,6 +97,18 @@ STAGES = [
         group="weekly",
         description="Normalise article text for analysis",
     ),
+    Stage(
+        name="relevance",
+        module="src.preprocessing.topic_relevance",
+        group="weekly",
+        description="Flag which articles are actually about the subject",
+    ),
+    Stage(
+        name="sentiment",
+        module="src.sentiment.finbert_analysis",
+        group="weekly",
+        description="Score article sentiment with FinBERT",
+    ),
     # Stages still to be written. Uncomment each as it lands.
     #
     # Stage(
@@ -86,6 +117,24 @@ STAGES = [
     #     group="weekly",
     #     description="Tag articles with the companies they mention",
     # ),
+    # RETIRED 2026-08-24, not pending. VADER is deliberately out of the
+    # pipeline - this is not a stage waiting to be finished.
+    #
+    # The 176-article calibration sample found it level with a
+    # majority-class baseline on the held-out half (48.4% against 48.4%),
+    # and it made 12 sign errors against FinBERT's 5. Sign errors are what
+    # a weekly average cannot absorb, so FinBERT is the reported metric and
+    # VADER adds nothing worth the second number. The agreement-as-
+    # confidence idea was dropped with it: agreement with an untrustworthy
+    # scorer is not evidence.
+    #
+    # src/sentiment/vader_analysis.py is untouched and still runnable by
+    # hand. Uncommenting the block below puts it back, but two things need
+    # doing with it rather than just removing the hashes: rename it, since
+    # `sentiment` is now the live FinBERT stage above and two stages cannot
+    # share a name, and re-check BODY_SENTIMENT_CENTRE, last calibrated on
+    # 2026-08-22 and frozen at +0.15.
+    #
     # Stage(
     #     name="sentiment",
     #     module="src.sentiment.vader_analysis",
@@ -138,6 +187,28 @@ def run_stage(stage: Stage, log) -> tuple[bool, float]:
 
     # `-u` keeps the child's output unbuffered so the log stays in step with
     # what actually happened, even if the stage is killed part-way through.
+    #
+    # PYTHONIOENCODING is what stops a stage dying on an article title. The
+    # `encoding="utf-8"` below governs how this process DECODES what the
+    # child sends; it says nothing about how the child ENCODES it. Writing
+    # to a pipe on Windows, the child defaults to the ANSI codepage
+    # (cp1252), so printing a title containing anything outside it raises
+    # UnicodeEncodeError inside the stage and takes the run down. It bit
+    # vader_analysis on 2026-08-21 in its face-validity report.
+    #
+    # That failure is data-dependent - it needs such a title to land in the
+    # eight most extreme articles of the week - so it appears intermittently
+    # rather than reproducibly, which is the worst way for it to appear.
+    # Forcing the child to UTF-8 makes both ends agree.
+    child_env = dict(os.environ)
+    child_env["PYTHONIOENCODING"] = "utf-8"
+
+    # Progress bars are for terminals. Streamed into a log file they arrive
+    # as thousands of redraw lines, burying the output that matters, and
+    # they are drawn with block characters that caused the encoding failure
+    # above. The stage still prints its own progress.
+    child_env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+
     process = subprocess.Popen(
         [sys.executable, "-u", "-m", stage.module],
         cwd=BASE_DIR,
@@ -146,6 +217,7 @@ def run_stage(stage: Stage, log) -> tuple[bool, float]:
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=child_env,
     )
 
     for line in process.stdout:

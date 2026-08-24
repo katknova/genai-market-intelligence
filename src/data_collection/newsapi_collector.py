@@ -11,6 +11,7 @@ from src.settings import (NEWSAPI_KEY,
                           NEWSAPI_PAGE_SIZE,
                           ARTICLE_SOURCES_DIR
                           )
+from src.utils.text import as_search_phrase
 
 
 # Initialise the NewsApiClient with the API key from settings
@@ -61,8 +62,11 @@ def fetch_articles(client:NewsApiClient, query: str, page: int = 1) -> list[dict
     """
     from_date, to_date = build_date_range()
 
+    # Quoted, so NewsAPI matches the phrase rather than the loose set of
+    # words. The `query` recorded on each row stays unquoted - it is the
+    # topic label the analysis groups by, not the wire format.
     response = client.get_everything(
-        q=query,
+        q=as_search_phrase(query),
         language=NEWSAPI_LANGUAGE,
         sort_by=NEWSAPI_SORT_BY,
         page_size=NEWSAPI_PAGE_SIZE,

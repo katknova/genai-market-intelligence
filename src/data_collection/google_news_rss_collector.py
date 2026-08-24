@@ -6,13 +6,19 @@ import feedparser
 
 from src.entities import SEARCH_TERMS
 from src.settings import GOOGLE_NEWS_RSS_BASE_URL, ARTICLE_SOURCES_DIR
+from src.utils.text import as_search_phrase
 
 
 def build_rss_url(query: str) -> str:
     """
     Build a Google News RSS search URL for one query term.
+
+    The term is quoted before encoding so Google matches the phrase.
+    `quote_plus` turns the quotes into %22, which is what the URL needs -
+    the same phrase-matching fix applied to the NewsAPI collector, kept in
+    one shared helper so the two cannot drift apart.
     """
-    encoded_query = quote_plus(query)
+    encoded_query = quote_plus(as_search_phrase(query))
     return GOOGLE_NEWS_RSS_BASE_URL.format(query=encoded_query)
 
 

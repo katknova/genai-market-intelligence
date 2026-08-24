@@ -15,6 +15,12 @@ Two columns are produced:
 
     clean_title   every row  - the headline, publisher suffix removed
     clean_body    'ok' rows  - the article body, boilerplate removed
+    masked_title  every row  - clean_title, entity names neutralised
+    masked_body   'ok' rows  - clean_body, entity names neutralised
+
+The masked pair exists because the sentiment scorer and the company
+detector want opposite things from the same sentence. See
+`entity_matching.py` for why, and which names are affected.
 
 No text is overwritten - `title` and the cleaned columns sit side by side,
 so every edit can be inspected.
@@ -38,9 +44,10 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
+from src.preprocessing.entity_matching import mask_entities
 from src.settings import PROCESSED_DIR, SCRAPED_DIR
 from src.utils.io import find_dated_files
-from src.utils.text import normalize_quotes, strip_publisher_suffix
+from src.utils.text import normalize_quotes, split_sentences, strip_publisher_suffix
 
 # ---------------------------------------------------------------------
 # Boilerplate sentences
@@ -104,16 +111,13 @@ HTML_REMNANTS = re.compile(
 # odd places, so it is cleaner to remove it.
 URL_PATTERN = re.compile(r"https?://\S+|www\.\S+")
 
-# Split on sentence-ending punctuation followed by whitespace.
+# Sentence splitting now lives in utils/text.py, because the sentiment
+# stage needs the same boundaries this one uses. See `split_sentences`.
 #
-# (?<=[.!?]) is a "lookbehind": it means *preceded by* . ! or ? but does not
-# consume that character, so the punctuation stays attached to the sentence.
-#
-# This is a rough splitter - it will break on "Dr. Smith" - but that is
+# It is a rough splitter - it will break on "Dr. Smith" - but that is
 # acceptable here. The worst case is that one real sentence gets split into
 # two, and both halves are kept unless they match BOILERPLATE. It never
 # causes text to be lost.
-SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 
 # Safety limit. If the boilerplate rules want to delete more than this
 # share of an article, we assume the rules have misfired on an unusual
@@ -181,7 +185,7 @@ def drop_boilerplate_sentences(text: str) -> str:
     sentence by sentence means the boundary is decided by punctuation the
     publisher wrote, not by us.
     """
-    sentences = SENTENCE_SPLIT.split(text)
+    sentences = split_sentences(text)
     kept = [s for s in sentences if not BOILERPLATE.search(s)]
 
     return " ".join(kept)
@@ -269,6 +273,25 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
     df["body_chars_removed"] = (original_len - df["clean_body"].str.len()).clip(lower=0)
 
     df["clean_word_count"] = df["clean_body"].str.split().str.len()
+
+    # Masked copies for the sentiment scorer, alongside - never replacing -
+    # the clean columns.
+    #
+    # The two versions answer different questions and both are needed. The
+    # scorer wants "Riot Platforms" gone, because VADER reads it as civil
+    # unrest and scores the company -2.6. Company detection wants it
+    # emphatically present, because the name is the thing it is looking
+    # for. Masking in place would make the corpus unable to tell us which
+    # companies it is about.
+    print("Masking entity names for sentiment...")
+    df["masked_title"] = df["clean_title"].apply(mask_entities)
+    df["masked_body"] = df["clean_body"].apply(mask_entities)
+
+    masked_rows = int(
+        (df["masked_title"] != df["clean_title"]).sum()
+        + (df["masked_body"] != df["clean_body"]).sum()
+    )
+    print(f"  Masked a name in {masked_rows:,} title/body fields")
 
     return df
 

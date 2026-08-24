@@ -20,8 +20,8 @@
 
 param(
     [switch]$Unregister,
-    [string]$DailyTime  = "09:00",
-    [string]$WeeklyTime = "09:30",
+    [string]$DailyTime  = "12:00",
+    [string]$WeeklyTime = "12:30",
     [string]$WeeklyDay  = "Monday"
 )
 
@@ -48,8 +48,22 @@ if (-not (Test-Path $Wrapper)) {
 
 # StartWhenAvailable catches up missed runs; the execution time limit stops
 # a hung scrape from blocking the following day's run.
+#
+# WakeToRun was added on 2026-08-24 after both tasks failed silently. The
+# machine was asleep at 11:00 and 11:30, so neither ran; StartWhenAvailable
+# then fired both together at 11:55:23, the instant the machine came back,
+# and both were killed within moments with STATUS_CONTROL_C_EXIT
+# (0xC000013A) before Python had even opened its log file. Nothing was
+# collected and nothing was written to say so.
+#
+# StartWhenAvailable alone means a missed run is retried at the least
+# stable moment there is - during a power transition, competing with
+# whatever else the machine is doing as it resumes. Waking the machine at
+# the scheduled time avoids the race rather than recovering from it, and
+# the catch-up behaviour stays as a second line of defence.
 $settings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable `
+    -WakeToRun `
     -DontStopIfGoingOnBatteries `
     -AllowStartIfOnBatteries `
     -ExecutionTimeLimit (New-TimeSpan -Hours 3) `

@@ -83,7 +83,14 @@ FINAL_STATUSES = {
     "unscrapeable",
     "non_news_source",
     "invalid_url",
+    "title_only",
 }
+
+# The collector whose rows carry a headline and nothing more. Its links go
+# to Google's redirect and consent pages rather than to articles, so no
+# amount of retrying produces a body. Kept as a named constant because the
+# scraper skips on it and the reason should be findable from the value.
+TITLE_ONLY_SOURCE = "Google News RSS"
 
 TEXT_COLUMNS = ["title", "author", "description", "content", "analysis_text", "full_text"]
 
@@ -329,6 +336,21 @@ def scrape_articles(df: pd.DataFrame, limit: int | None = None) -> pd.DataFrame:
     """
     df = df.copy()
     df["skip_reason"] = df["url"].apply(url_skip_reason)
+
+    # Google News RSS is a title-only source, by construction rather than by
+    # accident. Its links are consent and redirect interstitials rather than
+    # article URLs, so there is no body text behind them to fetch - not text
+    # that is hard to get, text that does not exist at the other end.
+    #
+    # These rows were already skipped by host match, but they were being
+    # counted as "unscrapeable" alongside genuine failures, which made a
+    # working pipeline look like it was losing most of its corpus. Marking
+    # them separately keeps the failure counts honest.
+    #
+    # The rows themselves stay. Google News RSS earns its place through
+    # headline coverage, and every one of them carries a title that the
+    # cleaning, screening and title-level stages downstream still use.
+    df.loc[df["source"] == TITLE_ONLY_SOURCE, "skip_reason"] = "title_only"
 
     full_texts: dict[int, str | None] = {}
     statuses: dict[int, str] = {}
